@@ -1,0 +1,39 @@
+exchange:
+  name: binance
+  testnet: true
+
+trading:
+  symbol: BTCUSDT
+  interval: 1h
+  strategy: sma_crossover
+
+strategies:
+  sma_crossover:
+    sma_fast: 200
+    sma_slow: 600
+  ema_crossover:
+    ema_fast: 13
+    ema_slow: 38
+    stop_loss_pct: 0.02
+    take_profit_pct: 0.10
+  ml_trend:
+    model_path: models/trend_model.pkl
+    buy_threshold: 0.6
+    sell_threshold: 0.4
+    features:
+      lookback_periods: [1, 4, 12, 24]
+
+risk:
+  maker_fee: 0.0005
+  taker_fee: 0.0007
+  max_drawdown_pct: 0.20
+  min_trade_size_usd: 5
+  position_size: 1.0  # fraction of available balance
+
+backtest:
+  initial_balance: 1000
+  start_date: "2021-01-01"
+
+dashboard:
+  host: 127.0.0.1
+  port: 8050
