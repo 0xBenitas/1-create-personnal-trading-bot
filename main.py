@@ -3,6 +3,8 @@
 Usage:
     python main.py backtest --strategy sma_crossover --symbol BTCUSDT --start "01 January 2021"
     python main.py backtest --strategy ema_crossover --symbol ETHUSDT --start "01 January 2021"
+    python main.py train --strategy ml_trend --symbol ETHUSDT --start "01 January 2021"
+    python main.py backtest --strategy ml_trend --symbol ETHUSDT --start "01 January 2021"
     python main.py live --strategy sma_crossover
     python main.py dashboard
 """
@@ -129,9 +131,47 @@ def cmd_live(args: argparse.Namespace, config: dict) -> None:
     trader.run(interval_seconds=3600)
 
 
+def cmd_train(args: argparse.Namespace, config: dict) -> None:
+    """Train a ML model on historical data."""
+    from src.data.fetcher import fetch_historical
+    from src.strategies.ml.trend_predictor import MLTrendStrategy
+
+    symbol = args.symbol or config["trading"]["symbol"]
+    start_date = args.start or config["backtest"]["start_date"]
+
+    strategy_config = config["strategies"].get("ml_trend", {})
+    strategy = MLTrendStrategy(strategy_config)
+
+    logger.info(f"Training ML model on {symbol} from {start_date}")
+
+    # Fetch data
+    df = fetch_historical(symbol=symbol, start_date=start_date)
+
+    # Train
+    metrics = strategy.train(df)
+
+    print("\n" + "=" * 60)
+    print("  ML MODEL TRAINING RESULTS")
+    print("=" * 60)
+    print(f"  Samples:                {metrics['n_samples']:>12d}")
+    print(f"  Features:               {metrics['n_features']:>12d}")
+    print(f"  CV Accuracy (mean):     {metrics['cv_accuracy_mean']:>11.4f}")
+    print(f"  CV Accuracy (std):      {metrics['cv_accuracy_std']:>11.4f}")
+    print(f"  Target balance:         {metrics['target_balance']}")
+    print("=" * 60)
+    print(f"\n  Model saved. You can now backtest with:")
+    print(f"  python main.py backtest --strategy ml_trend --symbol {symbol} --start \"{start_date}\"")
+
+
 def cmd_dashboard(args: argparse.Namespace, config: dict) -> None:
     """Launch the web dashboard."""
-    logger.info("Dashboard coming in Phase 3. Use 'backtest' or 'live' for now.")
+    from src.dashboard.app import create_app
+
+    host = config.get("dashboard", {}).get("host", "127.0.0.1")
+    port = config.get("dashboard", {}).get("port", 8050)
+    logger.info(f"Starting dashboard on {host}:{port}")
+    app = create_app(config)
+    app.run(host=host, port=port, debug=True)
 
 
 def main():
@@ -150,6 +190,12 @@ def main():
     live_parser.add_argument("--strategy", type=str, help="Strategy name")
     live_parser.add_argument("--symbol", type=str, help="Trading pair")
 
+    # Train ML
+    train_parser = subparsers.add_parser("train", help="Train a ML model")
+    train_parser.add_argument("--strategy", type=str, default="ml_trend", help="ML strategy to train")
+    train_parser.add_argument("--symbol", type=str, help="Trading pair for training data")
+    train_parser.add_argument("--start", type=str, help="Start date for training data")
+
     # Dashboard
     subparsers.add_parser("dashboard", help="Launch web dashboard")
 
@@ -160,6 +206,8 @@ def main():
         cmd_backtest(args, config)
     elif args.command == "live":
         cmd_live(args, config)
+    elif args.command == "train":
+        cmd_train(args, config)
     elif args.command == "dashboard":
         cmd_dashboard(args, config)
     else:

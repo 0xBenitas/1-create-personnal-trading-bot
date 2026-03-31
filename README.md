@@ -31,10 +31,22 @@ python main.py backtest --strategy sma_crossover --symbol BTCUSDT --start "01 Ja
 python main.py backtest --strategy ema_crossover --symbol ETHUSDT --start "01 January 2021"
 ```
 
+### Train ML Model
+```bash
+python main.py train --symbol ETHUSDT --start "01 January 2021"
+python main.py backtest --strategy ml_trend --symbol ETHUSDT --start "01 January 2021"
+```
+
 ### Live Trading
 ```bash
 # Configurer les clés API dans .env d'abord
 python main.py live --strategy sma_crossover
+```
+
+### Dashboard Web
+```bash
+python main.py dashboard
+# Ouvrir http://127.0.0.1:8050
 ```
 
 ### Tests
@@ -48,6 +60,7 @@ pytest tests/ -v
 |-----------|-------------|------------|
 | `sma_crossover` | Golden/Death Cross SMA | `sma_fast=200`, `sma_slow=600` |
 | `ema_crossover` | EMA crossover + SL/TP | `ema_fast=13`, `ema_slow=38`, `stop_loss=2%`, `take_profit=10%` |
+| `ml_trend` | ML trend prediction (GradientBoosting) | `buy_threshold=0.6`, `sell_threshold=0.4`, `horizon=12` |
 
 ## Configuration
 
@@ -56,5 +69,5 @@ Toute la config est dans `config/settings.yaml`. Les clés API sont dans `.env` 
 ## Roadmap
 
 - [x] Phase 1 : Fondation (structure modulaire, backtesting, CLI)
-- [ ] Phase 2 : Trading live Binance + stratégie ML (sklearn)
-- [ ] Phase 3 : Dashboard web (Dash/Plotly)
+- [x] Phase 2 : Trading live Binance + strategie ML (GradientBoosting, 24 features, walk-forward CV)
+- [x] Phase 3 : Dashboard web (Dash/Plotly - backtest lab, portfolio overview, live monitor)
