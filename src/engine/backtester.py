@@ -2,6 +2,8 @@
 
 Simulates the grid bot on historical OHLCV data.
 Uses candle high/low to simulate limit order fills.
+Supports all optimization features: RSI filter, regime filter,
+geometric spacing, weighted quantities, trailing shift.
 """
 
 from datetime import datetime
@@ -10,7 +12,7 @@ import pandas as pd
 from loguru import logger
 
 from src.core.models import GridConfig, BacktestResult, GridSnapshot
-from src.data.indicators import add_atr, add_choppiness
+from src.data.indicators import add_atr, add_choppiness, add_rsi
 from src.engine.grid_engine import GridEngine
 
 
@@ -38,6 +40,10 @@ class GridBacktester:
         # Add indicators for regime detection and grid sizing
         df = add_atr(df, self.config.atr_period)
         df = add_choppiness(df, self.config.chop_period)
+
+        # Add RSI for anti-crash filter
+        if self.config.rsi_filter:
+            df = add_rsi(df, window=self.config.rsi_period)
 
         # Find first row with valid ATR > 0
         valid_atr = df[df["ATR"].notna() & (df["ATR"] > 0)]
@@ -89,6 +95,11 @@ class GridBacktester:
             high = row["high"]
             atr = row["ATR"] if pd.notna(row["ATR"]) else 0
             chop = row["CHOP"] if pd.notna(row["CHOP"]) else 50
+
+            # Update RSI
+            if self.config.rsi_filter and "RSI" in df.columns:
+                rsi = row["RSI"] if pd.notna(row["RSI"]) else 50
+                engine.update_rsi(rsi)
 
             # Update regime
             if self.config.regime_filter:
@@ -170,7 +181,7 @@ class GridBacktester:
             buy_hold_roi_pct=round(buy_hold_roi, 2),
             vs_hold_pct=round(roi - buy_hold_roi, 2),
             completed_cycles=n_cycles,
-            total_buy_fills=n_cycles,  # each cycle = 1 buy + 1 sell
+            total_buy_fills=n_cycles,
             total_sell_fills=n_cycles,
             avg_profit_per_cycle=round(avg_profit, 4),
             avg_profit_pct_per_cycle=round(avg_profit_pct, 4),

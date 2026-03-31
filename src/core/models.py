@@ -59,6 +59,16 @@ class GridConfig:
     chop_threshold: float = 50.0    # chop > threshold = ranging (good)
     max_open_orders: int = 20
     rebalance_on_breakout: bool = True  # reposition grid on range breakout
+    # --- Optimization settings ---
+    spacing: str = "geometric"          # "geometric" (equal %) or "arithmetic" (equal $)
+    weighted_qty: bool = True           # buy more at lower levels (DCA effect)
+    rsi_filter: bool = True             # skip buys when RSI < oversold (falling knife)
+    rsi_period: int = 14
+    rsi_oversold: float = 25.0          # don't buy below this RSI (crash zone)
+    rsi_overbought: float = 75.0        # don't sell above this (let it run)
+    rebalance_cooldown: int = 6         # min candles between rebalances
+    trailing_shift: bool = True         # shift grid up as profits accumulate
+    trailing_shift_pct: float = 0.02    # shift when profit > 2% of investment
 
 
 @dataclass

@@ -14,6 +14,16 @@ grid:
   chop_threshold: 50.0
   rebalance_on_breakout: true
   max_open_orders: 20
+  # --- Optimization settings ---
+  spacing: geometric           # geometric (equal %) or arithmetic (equal $)
+  weighted_qty: true           # buy more at lower levels (DCA effect)
+  rsi_filter: true             # don't buy during crashes (falling knife)
+  rsi_period: 14
+  rsi_oversold: 25.0           # skip buys when RSI below this
+  rsi_overbought: 75.0
+  rebalance_cooldown: 6        # min candles between rebalances
+  trailing_shift: true         # shift grid up as profits accumulate
+  trailing_shift_pct: 0.02     # shift when profit > 2% of investment
   # Manual bounds (used if use_atr_spacing=false):
   # lower_price: 1500
   # upper_price: 2500

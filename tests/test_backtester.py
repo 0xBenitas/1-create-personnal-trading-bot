@@ -45,6 +45,7 @@ def test_backtest_ranging_market():
         symbol="TEST", num_grids=10, total_investment=1000,
         use_atr_spacing=True, atr_multiplier=2.0,
         regime_filter=False, rebalance_on_breakout=True,
+        spacing="arithmetic", weighted_qty=False, rsi_filter=False, trailing_shift=False,
     )
 
     bt = GridBacktester(config, fee_rate=0.001)
@@ -65,6 +66,7 @@ def test_backtest_generates_profit_in_range():
         symbol="TEST", num_grids=10, total_investment=1000,
         use_atr_spacing=True, atr_multiplier=3.0,
         regime_filter=False, rebalance_on_breakout=True,
+        spacing="arithmetic", weighted_qty=False, rsi_filter=False, trailing_shift=False,
     )
 
     bt = GridBacktester(config, fee_rate=0.0005)  # low fees
@@ -83,6 +85,7 @@ def test_backtest_with_regime_filter():
         use_atr_spacing=True, atr_multiplier=2.0,
         regime_filter=True,
         rebalance_on_breakout=True,
+        spacing="arithmetic", weighted_qty=False, rsi_filter=False, trailing_shift=False,
     )
 
     bt = GridBacktester(config, fee_rate=0.001)
@@ -98,6 +101,7 @@ def test_backtest_drawdown_tracked():
         symbol="TEST", num_grids=10, total_investment=1000,
         use_atr_spacing=True, atr_multiplier=2.0,
         regime_filter=False, rebalance_on_breakout=True,
+        spacing="arithmetic", weighted_qty=False, rsi_filter=False, trailing_shift=False,
     )
 
     bt = GridBacktester(config, fee_rate=0.001)
@@ -113,6 +117,7 @@ def test_backtest_equity_curve_length():
         symbol="TEST", num_grids=5, total_investment=1000,
         use_atr_spacing=True, atr_multiplier=2.0,
         regime_filter=False, rebalance_on_breakout=True,
+        spacing="arithmetic", weighted_qty=False, rsi_filter=False, trailing_shift=False,
     )
 
     bt = GridBacktester(config, fee_rate=0.001)
@@ -129,6 +134,7 @@ def test_backtest_snapshots():
         symbol="TEST", num_grids=5, total_investment=1000,
         use_atr_spacing=True, atr_multiplier=2.0,
         regime_filter=False, rebalance_on_breakout=True,
+        spacing="arithmetic", weighted_qty=False, rsi_filter=False, trailing_shift=False,
     )
 
     bt = GridBacktester(config, fee_rate=0.001, snapshot_interval=10)
@@ -138,3 +144,22 @@ def test_backtest_snapshots():
     snap = result.snapshots[0]
     assert snap.investment > 0
     assert snap.current_price > 0
+
+
+def test_backtest_with_optimizations():
+    """Backtest with all optimization features enabled."""
+    df = _make_ranging_data(n=1000, center=100, amplitude=20)
+    config = GridConfig(
+        symbol="TEST", num_grids=10, total_investment=1000,
+        use_atr_spacing=True, atr_multiplier=2.0,
+        regime_filter=True, rebalance_on_breakout=True,
+        spacing="geometric", weighted_qty=True,
+        rsi_filter=True, trailing_shift=True,
+    )
+
+    bt = GridBacktester(config, fee_rate=0.001)
+    result = bt.run(df)
+
+    assert result.initial_investment == 1000
+    assert result.final_value > 0
+    assert len(result.equity_curve) > 0

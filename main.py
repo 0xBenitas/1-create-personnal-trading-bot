@@ -3,6 +3,7 @@
 Usage:
     python main.py backtest
     python main.py backtest --symbol BTCUSDT --grids 30 --investment 5000
+    python main.py optimize --symbol ETHUSDT --quick
     python main.py live
     python main.py dashboard
 """
@@ -45,11 +46,20 @@ def _build_grid_config(args, config) -> "GridConfig":
         rebalance_on_breakout=grid_cfg.get("rebalance_on_breakout", True),
         lower_price=grid_cfg.get("lower_price", 0),
         upper_price=grid_cfg.get("upper_price", 0),
+        # Optimization settings
+        spacing=grid_cfg.get("spacing", "geometric"),
+        weighted_qty=grid_cfg.get("weighted_qty", True),
+        rsi_filter=grid_cfg.get("rsi_filter", True),
+        rsi_period=grid_cfg.get("rsi_period", 14),
+        rsi_oversold=grid_cfg.get("rsi_oversold", 25.0),
+        rsi_overbought=grid_cfg.get("rsi_overbought", 75.0),
+        rebalance_cooldown=grid_cfg.get("rebalance_cooldown", 6),
+        trailing_shift=grid_cfg.get("trailing_shift", True),
+        trailing_shift_pct=grid_cfg.get("trailing_shift_pct", 0.02),
     )
 
 
 def cmd_backtest(args, config):
-    from src.core.models import GridConfig
     from src.data.fetcher import fetch_historical
     from src.engine.backtester import GridBacktester
 
@@ -60,6 +70,7 @@ def cmd_backtest(args, config):
 
     logger.info(f"Grid Backtest: {grid_config.symbol} from {start_date}")
     logger.info(f"Grids={grid_config.num_grids}, Investment={grid_config.total_investment} USDT")
+    logger.info(f"Spacing={grid_config.spacing}, Weighted={grid_config.weighted_qty}, RSI={grid_config.rsi_filter}")
 
     df = fetch_historical(symbol=grid_config.symbol, start_date=start_date)
 
@@ -87,6 +98,23 @@ def cmd_backtest(args, config):
     print(f"  Max Coin Exposure:      {result.max_coin_exposure_pct:>11.2f}%")
     print(f"  Grid Uptime:            {result.uptime_pct:>11.1f}%")
     print("=" * 65)
+
+
+def cmd_optimize(args, config):
+    from src.data.fetcher import fetch_historical
+    from src.engine.optimizer import optimize, format_report, QUICK_SEARCH_SPACE
+
+    grid_config = _build_grid_config(args, config)
+    start_date = args.start or config.get("backtest", {}).get("start_date", "01 January 2024")
+    fee_rate = config.get("risk", {}).get("fee_rate", 0.001)
+
+    logger.info(f"Optimizing: {grid_config.symbol} from {start_date}")
+
+    df = fetch_historical(symbol=grid_config.symbol, start_date=start_date)
+
+    search_space = QUICK_SEARCH_SPACE if args.quick else None
+    report = optimize(df, grid_config, search_space=search_space, fee_rate=fee_rate)
+    print(format_report(report))
 
 
 def cmd_live(args, config):
@@ -150,6 +178,15 @@ def main():
     bt.add_argument("--atr-mult", type=float, help="ATR multiplier for grid range")
     bt.add_argument("--start", type=str, help="Start date")
 
+    # Optimize
+    opt = subparsers.add_parser("optimize", help="Find best grid parameters")
+    opt.add_argument("--symbol", type=str, help="Trading pair")
+    opt.add_argument("--grids", type=int, help="Base grid count")
+    opt.add_argument("--investment", type=float, help="Total investment in USDT")
+    opt.add_argument("--atr-mult", type=float, help="Base ATR multiplier")
+    opt.add_argument("--start", type=str, help="Start date")
+    opt.add_argument("--quick", action="store_true", help="Quick optimization (fewer combos)")
+
     # Live
     live = subparsers.add_parser("live", help="Run live grid bot")
     live.add_argument("--symbol", type=str)
@@ -165,6 +202,8 @@ def main():
 
     if args.command == "backtest":
         cmd_backtest(args, config)
+    elif args.command == "optimize":
+        cmd_optimize(args, config)
     elif args.command == "live":
         cmd_live(args, config)
     elif args.command == "dashboard":

@@ -70,3 +70,44 @@ def calculate_quantity_per_grid(
     # Reserve for fees
     quantity *= (1 - fee_rate)
     return quantity
+
+
+def calculate_weighted_quantities(
+    total_investment: float,
+    levels: list[float],
+    current_price: float,
+    fee_rate: float = 0.001,
+) -> dict[float, float]:
+    """Calculate weighted quantities — buy more at lower levels (DCA effect).
+
+    Lower levels get more capital allocation, so when price drops further,
+    the bot accumulates more coins cheaply. When price bounces, the profit
+    from these larger positions is bigger.
+
+    Returns:
+        Dict mapping each buy level price -> quantity to buy.
+    """
+    buy_levels = [l for l in levels if l < current_price]
+    if not buy_levels:
+        # Fallback: equal allocation
+        qty = (total_investment / max(len(levels), 1)) / current_price * (1 - fee_rate)
+        return {l: qty for l in levels}
+
+    # Weight: lower price = higher weight (inverse price weighting)
+    max_price = max(buy_levels)
+    weights = {}
+    for price in buy_levels:
+        # Weight inversely proportional to price (lower = more weight)
+        weights[price] = max_price / price
+
+    total_weight = sum(weights.values())
+
+    # Allocate investment proportionally to weights
+    # Use half the investment for buys (other half stays as reserve for sells/rebalance)
+    buy_budget = total_investment * 0.8
+    quantities = {}
+    for price, weight in weights.items():
+        allocation = buy_budget * (weight / total_weight)
+        quantities[price] = (allocation / price) * (1 - fee_rate)
+
+    return quantities

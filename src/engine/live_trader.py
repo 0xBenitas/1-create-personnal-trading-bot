@@ -9,7 +9,7 @@ from datetime import datetime
 from loguru import logger
 
 from src.core.models import GridConfig
-from src.data.indicators import add_atr, add_choppiness
+from src.data.indicators import add_atr, add_choppiness, add_rsi
 from src.engine.grid_engine import GridEngine
 from src.engine.risk_manager import RiskManager, RiskConfig
 from src.exchange.base import ExchangeClient
@@ -43,6 +43,8 @@ class LiveGridTrader:
         )
         df = add_atr(df, self.grid_config.atr_period)
         df = add_choppiness(df, self.grid_config.chop_period)
+        if self.grid_config.rsi_filter:
+            df = add_rsi(df, window=self.grid_config.rsi_period)
 
         current_price = df.iloc[-1]["close"]
         atr = df["ATR"].iloc[-1]
@@ -60,6 +62,7 @@ class LiveGridTrader:
 
         logger.info(f"Grid: [{lower:.2f} - {upper:.2f}], {self.grid_config.num_grids} levels")
         logger.info(f"Investment: {self.grid_config.total_investment} USDT")
+        logger.info(f"Spacing: {self.grid_config.spacing}, Weighted: {self.grid_config.weighted_qty}")
 
     def tick(self) -> None:
         """One iteration of the trading loop."""
@@ -70,6 +73,8 @@ class LiveGridTrader:
             )
             df = add_atr(df, self.grid_config.atr_period)
             df = add_choppiness(df, self.grid_config.chop_period)
+            if self.grid_config.rsi_filter:
+                df = add_rsi(df, window=self.grid_config.rsi_period)
 
             row = df.iloc[-1]
             current_price = row["close"]
@@ -77,6 +82,7 @@ class LiveGridTrader:
             high = row["high"]
             atr = row["ATR"] if not _isnan(row["ATR"]) else 0
             chop = row["CHOP"] if not _isnan(row["CHOP"]) else 50
+
             now = datetime.now()
 
             # Risk check
@@ -85,6 +91,11 @@ class LiveGridTrader:
             if not self.risk_manager.check(total_value, coin_value):
                 logger.warning("Risk manager blocked trading")
                 return
+
+            # Update RSI
+            if self.grid_config.rsi_filter and "RSI" in df.columns:
+                rsi = row["RSI"] if not _isnan(row["RSI"]) else 50
+                self.engine.update_rsi(rsi)
 
             # Update regime
             self.engine.update_regime(chop, atr)
@@ -109,7 +120,8 @@ class LiveGridTrader:
             logger.info(
                 f"Price={current_price:.2f} | State={snapshot.state} | "
                 f"Cycles={snapshot.filled_cycles} | Profit={snapshot.total_profit:.2f} | "
-                f"ROI={snapshot.roi_pct:.2f}% | Regime={snapshot.market_regime}"
+                f"ROI={snapshot.roi_pct:.2f}% | Regime={snapshot.market_regime} | "
+                f"RSI={self.engine.current_rsi:.1f}"
             )
 
         except Exception as e:

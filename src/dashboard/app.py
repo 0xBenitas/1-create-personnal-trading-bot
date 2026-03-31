@@ -52,14 +52,30 @@ def create_app(config: dict) -> Dash:
                           style=_input_style()),
             ], style={"flex": "0.5", "minWidth": "90px"}),
             html.Div([
-                html.Label("Regime Filter", style={"fontSize": "12px", "color": "#888"}),
-                dcc.Checklist(
-                    id="regime-filter",
-                    options=[{"label": " Enabled", "value": "on"}],
-                    value=["on"],
-                    style={"marginTop": "8px"},
+                html.Label("Spacing", style={"fontSize": "12px", "color": "#888"}),
+                dcc.Dropdown(
+                    id="spacing",
+                    options=[
+                        {"label": "Geometric (%)", "value": "geometric"},
+                        {"label": "Arithmetic ($)", "value": "arithmetic"},
+                    ],
+                    value="geometric",
+                    style={"color": "#000"},
                 ),
-            ], style={"flex": "0.6", "minWidth": "100px"}),
+            ], style={"flex": "0.7", "minWidth": "120px"}),
+            html.Div([
+                html.Label("Filters", style={"fontSize": "12px", "color": "#888"}),
+                dcc.Checklist(
+                    id="filters",
+                    options=[
+                        {"label": " Regime", "value": "regime"},
+                        {"label": " RSI", "value": "rsi"},
+                        {"label": " Weighted", "value": "weighted"},
+                    ],
+                    value=["regime", "rsi", "weighted"],
+                    style={"marginTop": "4px", "fontSize": "12px"},
+                ),
+            ], style={"flex": "1", "minWidth": "160px"}),
             html.Div([
                 html.Label("\u00a0", style={"fontSize": "12px"}),
                 html.Button("Run Backtest", id="run-btn", n_clicks=0,
@@ -93,12 +109,15 @@ def _register_callbacks(app, config):
         State("num-grids", "value"),
         State("investment", "value"),
         State("atr-mult", "value"),
-        State("regime-filter", "value"),
+        State("spacing", "value"),
+        State("filters", "value"),
         prevent_initial_call=True,
     )
-    def run_backtest(n_clicks, symbol, start_date, num_grids, investment, atr_mult, regime_filter):
+    def run_backtest(n_clicks, symbol, start_date, num_grids, investment, atr_mult, spacing, filters):
         if not n_clicks:
             return html.P("Click Run Backtest", style={"color": "#888"})
+
+        filters = filters or []
 
         try:
             from src.core.models import GridConfig
@@ -111,7 +130,10 @@ def _register_callbacks(app, config):
                 total_investment=float(investment),
                 atr_multiplier=float(atr_mult),
                 use_atr_spacing=True,
-                regime_filter="on" in (regime_filter or []),
+                regime_filter="regime" in filters,
+                spacing=spacing or "geometric",
+                weighted_qty="weighted" in filters,
+                rsi_filter="rsi" in filters,
             )
 
             df = fetch_historical(symbol=symbol, start_date=start_date)
