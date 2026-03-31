@@ -1,111 +1,132 @@
-"""Live trading engine.
+"""Live Grid Bot Trader.
 
-Migrated from live-ftx.py, now exchange-agnostic via ExchangeClient interface.
+Runs the grid bot on a real exchange via the ExchangeClient interface.
 """
 
 import time
+from datetime import datetime
 
 from loguru import logger
 
-from src.core.enums import Side, OrderType, SignalType
-from src.core.utils import truncate
-from src.engine.risk_manager import RiskManager
-from src.engine.portfolio import Portfolio
+from src.core.models import GridConfig
+from src.data.indicators import add_atr, add_choppiness
+from src.engine.grid_engine import GridEngine
+from src.engine.risk_manager import RiskManager, RiskConfig
 from src.exchange.base import ExchangeClient
-from src.strategies.base import BaseStrategy
 
 
-class LiveTrader:
-    """Live trading engine that executes strategy signals on a real exchange."""
+class LiveGridTrader:
+    """Live trading engine for the grid bot."""
 
     def __init__(
         self,
         exchange: ExchangeClient,
-        strategy: BaseStrategy,
-        risk_manager: RiskManager,
-        symbol: str = "BTCUSDT",
-        fiat_asset: str = "USDT",
-        crypto_asset: str = "BTC",
-        interval: str = "1h",
-        truncate_decimals: int = 4,
+        grid_config: GridConfig,
+        risk_config: RiskConfig,
+        fee_rate: float = 0.001,
+        interval_seconds: int = 60,  # check every minute
     ):
         self.exchange = exchange
-        self.strategy = strategy
-        self.risk_manager = risk_manager
-        self.symbol = symbol
-        self.fiat_asset = fiat_asset
-        self.crypto_asset = crypto_asset
-        self.interval = interval
-        self.truncate_decimals = truncate_decimals
-        self.portfolio = Portfolio(
-            fiat_symbol=fiat_asset,
-            coin_symbol=crypto_asset,
+        self.grid_config = grid_config
+        self.risk_manager = RiskManager(risk_config, grid_config.total_investment)
+        self.engine = GridEngine(grid_config)
+        self.fee_rate = fee_rate
+        self.interval_seconds = interval_seconds
+
+    def start(self) -> None:
+        """Initialize and start the grid bot."""
+        logger.info(f"Starting Grid Bot on {self.grid_config.symbol}")
+
+        # Fetch recent data for ATR calculation
+        df = self.exchange.get_klines(
+            self.grid_config.symbol, "1h", limit=100,
         )
+        df = add_atr(df, self.grid_config.atr_period)
+        df = add_choppiness(df, self.grid_config.chop_period)
+
+        current_price = df.iloc[-1]["close"]
+        atr = df["ATR"].iloc[-1]
+
+        # Auto-calculate grid bounds from ATR
+        if self.grid_config.use_atr_spacing:
+            half_range = atr * self.grid_config.atr_multiplier
+            lower = current_price - half_range
+            upper = current_price + half_range
+        else:
+            lower = self.grid_config.lower_price
+            upper = self.grid_config.upper_price
+
+        self.engine.initialize(current_price, lower, upper)
+
+        logger.info(f"Grid: [{lower:.2f} - {upper:.2f}], {self.grid_config.num_grids} levels")
+        logger.info(f"Investment: {self.grid_config.total_investment} USDT")
 
     def tick(self) -> None:
-        """Execute one trading cycle: fetch data, compute signal, execute order."""
-        logger.info(f"--- Tick: {self.symbol} ---")
+        """One iteration of the trading loop."""
+        try:
+            # Get current data
+            df = self.exchange.get_klines(
+                self.grid_config.symbol, "1h", limit=50,
+            )
+            df = add_atr(df, self.grid_config.atr_period)
+            df = add_choppiness(df, self.grid_config.chop_period)
 
-        # 1. Fetch recent candles
-        limit = self.strategy.required_warmup_periods + 50
-        df = self.exchange.get_klines(self.symbol, self.interval, limit=limit)
-        logger.info(f"Fetched {len(df)} candles")
+            row = df.iloc[-1]
+            current_price = row["close"]
+            low = row["low"]
+            high = row["high"]
+            atr = row["ATR"] if not _isnan(row["ATR"]) else 0
+            chop = row["CHOP"] if not _isnan(row["CHOP"]) else 50
+            now = datetime.now()
 
-        # 2. Compute indicators
-        df = self.strategy.compute_indicators(df)
+            # Risk check
+            total_value = self.engine.value_at_price(current_price)
+            coin_value = self.engine.coin_held * current_price
+            if not self.risk_manager.check(total_value, coin_value):
+                logger.warning("Risk manager blocked trading")
+                return
 
-        # 3. Generate signal (use previous completed candle, not current)
-        signal = self.strategy.generate_signal(df, -2)
-        logger.info(f"Signal: {signal.signal_type.value} at {signal.price}")
+            # Update regime
+            self.engine.update_regime(chop, atr)
 
-        # 4. Get current balances
-        fiat_balance = self.exchange.get_balance(self.fiat_asset)
-        crypto_balance = self.exchange.get_balance(self.crypto_asset)
-        current_price = df.iloc[-1]["close"]
-        logger.info(f"Balances: {fiat_balance} {self.fiat_asset}, {crypto_balance} {self.crypto_asset}")
+            # Check for rebalance
+            if self.engine.levels:
+                if current_price < self.engine.levels[0] or current_price > self.engine.levels[-1]:
+                    self.engine.current_atr = atr
+                    self.engine.rebalance(current_price)
 
-        # 5. Execute based on signal
-        if signal.signal_type == SignalType.BUY and self.risk_manager.can_buy(fiat_balance):
-            quantity = self.risk_manager.compute_position_size(fiat_balance, current_price)
-            quantity_str = truncate(quantity, self.truncate_decimals)
-            quantity_float = float(quantity_str)
+            # Process
+            completions = self.engine.update(current_price, low, high, now, self.fee_rate)
 
-            if quantity_float > 0:
-                order = self.exchange.place_order(
-                    symbol=self.symbol,
-                    side=Side.BUY,
-                    order_type=OrderType.MARKET,
-                    quantity=quantity_float,
+            for order in completions:
+                logger.info(
+                    f"Cycle completed: buy@{order.buy_price:.2f} -> sell@{order.sell_price:.2f} "
+                    f"profit={order.net_profit:.4f}"
                 )
-                logger.info(f"BUY order executed: {quantity_float} {self.crypto_asset}")
 
-        elif signal.signal_type == SignalType.SELL and crypto_balance > 0.0001:
-            quantity_str = truncate(crypto_balance, self.truncate_decimals)
-            quantity_float = float(quantity_str)
+            # Log status
+            snapshot = self.engine.get_snapshot(current_price, now)
+            logger.info(
+                f"Price={current_price:.2f} | State={snapshot.state} | "
+                f"Cycles={snapshot.filled_cycles} | Profit={snapshot.total_profit:.2f} | "
+                f"ROI={snapshot.roi_pct:.2f}% | Regime={snapshot.market_regime}"
+            )
 
-            if quantity_float > 0:
-                order = self.exchange.place_order(
-                    symbol=self.symbol,
-                    side=Side.SELL,
-                    order_type=OrderType.MARKET,
-                    quantity=quantity_float,
-                )
-                logger.info(f"SELL order executed: {quantity_float} {self.crypto_asset}")
+        except Exception as e:
+            logger.error(f"Tick error: {e}")
 
-        else:
-            logger.info("No opportunity")
-
-        # Update risk manager
-        total_value = fiat_balance + crypto_balance * current_price
-        self.risk_manager.update_balance(total_value)
-
-    def run(self, interval_seconds: int = 3600) -> None:
-        """Main trading loop. Runs tick() every interval_seconds."""
-        logger.info(f"Starting live trader for {self.symbol} (interval: {interval_seconds}s)")
+    def run(self) -> None:
+        """Main trading loop."""
+        self.start()
+        logger.info(f"Running (tick every {self.interval_seconds}s)...")
         while True:
-            try:
-                self.tick()
-            except Exception as e:
-                logger.error(f"Error during tick: {e}")
-            logger.info(f"Sleeping {interval_seconds}s until next tick...")
-            time.sleep(interval_seconds)
+            self.tick()
+            time.sleep(self.interval_seconds)
+
+
+def _isnan(val) -> bool:
+    try:
+        import math
+        return math.isnan(val)
+    except (TypeError, ValueError):
+        return True

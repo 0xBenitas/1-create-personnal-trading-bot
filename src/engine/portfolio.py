@@ -1,7 +1,4 @@
-"""Portfolio tracking module.
-
-Tracks wallet balances, open positions, and trade history.
-"""
+"""Portfolio tracking for the Grid Bot."""
 
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -9,50 +6,52 @@ from datetime import datetime
 import pandas as pd
 from loguru import logger
 
-from src.core.models import Trade
+from src.core.models import GridOrder
 
 
 @dataclass
 class Portfolio:
-    """Tracks the state of the trading portfolio."""
+    """Tracks grid bot portfolio state and trade history."""
 
     fiat_balance: float = 0.0
     coin_balance: float = 0.0
     fiat_symbol: str = "USDT"
     coin_symbol: str = "BTC"
-    trade_history: list[Trade] = field(default_factory=list)
-
-    @property
-    def total_value(self) -> float:
-        """Total portfolio value in fiat (requires current price)."""
-        return self.fiat_balance
+    completed_orders: list[GridOrder] = field(default_factory=list)
 
     def value_at_price(self, price: float) -> float:
-        """Total portfolio value at a given price."""
         return self.fiat_balance + self.coin_balance * price
 
-    def add_trade(self, trade: Trade) -> None:
-        """Record a completed trade."""
-        self.trade_history.append(trade)
-        logger.info(f"Trade recorded: {trade.reason} at {trade.entry_price}")
+    def add_completed_order(self, order: GridOrder) -> None:
+        self.completed_orders.append(order)
+
+    def summary(self, current_price: float) -> dict:
+        total = self.value_at_price(current_price)
+        profits = [o.net_profit for o in self.completed_orders]
+        return {
+            "fiat": round(self.fiat_balance, 2),
+            "coin": round(self.coin_balance, 8),
+            "total_value": round(total, 2),
+            "completed_cycles": len(self.completed_orders),
+            "total_profit": round(sum(profits), 2) if profits else 0,
+            "avg_profit": round(sum(profits) / len(profits), 4) if profits else 0,
+        }
 
     def to_dataframe(self) -> pd.DataFrame:
-        """Convert trade history to a DataFrame."""
-        if not self.trade_history:
+        if not self.completed_orders:
             return pd.DataFrame()
-
         records = []
-        for t in self.trade_history:
+        for o in self.completed_orders:
             records.append({
-                "entry_time": t.entry_time,
-                "exit_time": t.exit_time,
-                "side": t.side.value,
-                "entry_price": t.entry_price,
-                "exit_price": t.exit_price,
-                "quantity": t.quantity,
-                "fee": t.fee,
-                "exit_fee": t.exit_fee,
-                "pnl": t.pnl,
-                "reason": t.reason,
+                "buy_time": o.buy_time,
+                "sell_time": o.sell_time,
+                "buy_price": o.buy_price,
+                "sell_price": o.sell_price,
+                "quantity": o.quantity,
+                "gross_profit": o.gross_profit,
+                "net_profit": o.net_profit,
+                "return_pct": o.return_pct,
+                "buy_fee": o.buy_fee,
+                "sell_fee": o.sell_fee,
             })
         return pd.DataFrame(records)

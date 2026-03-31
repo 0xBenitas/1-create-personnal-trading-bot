@@ -1,231 +1,188 @@
-"""Backtesting engine.
+"""Grid Bot Backtester.
 
-Migrated from Complete_backtest.ipynb cell 9.
-Supports any BaseStrategy with optional stop loss and take profit.
+Simulates the grid bot on historical OHLCV data.
+Uses candle high/low to simulate limit order fills.
 """
+
+from datetime import datetime
 
 import pandas as pd
 from loguru import logger
 
-from src.core.enums import Side, SignalType
-from src.core.models import BacktestResult, Trade
-from src.strategies.base import BaseStrategy
+from src.core.models import GridConfig, BacktestResult, GridSnapshot
+from src.data.indicators import add_atr, add_choppiness
+from src.engine.grid_engine import GridEngine
 
 
-class Backtester:
-    """Event-driven backtesting engine."""
+class GridBacktester:
+    """Backtests a grid bot on historical data."""
 
     def __init__(
         self,
-        strategy: BaseStrategy,
-        initial_balance: float = 1000.0,
-        maker_fee: float = 0.0005,
-        taker_fee: float = 0.0007,
+        config: GridConfig,
+        fee_rate: float = 0.001,
+        snapshot_interval: int = 24,  # snapshot every N candles
     ):
-        self.strategy = strategy
-        self.initial_balance = initial_balance
-        self.maker_fee = maker_fee
-        self.taker_fee = taker_fee
+        self.config = config
+        self.fee_rate = fee_rate
+        self.snapshot_interval = snapshot_interval
 
     def run(self, df: pd.DataFrame) -> BacktestResult:
-        """Run backtest on the given OHLCV DataFrame.
+        """Run grid bot backtest on OHLCV DataFrame.
 
-        Returns a BacktestResult with all performance metrics.
+        The grid range is auto-calculated from ATR if use_atr_spacing=True,
+        otherwise uses config.lower_price / config.upper_price.
         """
-        # Compute indicators
-        df = self.strategy.compute_indicators(df.copy())
+        df = df.copy()
 
-        # State variables (matching Complete_backtest.ipynb)
-        fiat = self.initial_balance
-        coins = 0.0
-        wallet = self.initial_balance
-        last_ath = 0.0
-        stop_loss = 0.0
-        take_profit = float("inf")
-        buy_ready = True
+        # Add indicators for regime detection and grid sizing
+        df = add_atr(df, self.config.atr_period)
+        df = add_choppiness(df, self.config.chop_period)
+
+        # Find first row with valid ATR > 0
+        valid_atr = df[df["ATR"].notna() & (df["ATR"] > 0)]
+        if valid_atr.empty:
+            raise ValueError("Not enough data to compute ATR > 0")
+
+        start_idx = valid_atr.index[0]
+        start_pos = df.index.get_loc(start_idx)
+        if isinstance(start_pos, slice):
+            start_pos = start_pos.start
+
+        # Calculate initial grid bounds
+        first_row = df.iloc[start_pos]
+        current_price = first_row["close"]
+
+        if self.config.use_atr_spacing:
+            atr = first_row["ATR"]
+            half_range = atr * self.config.atr_multiplier
+            lower = current_price - half_range
+            upper = current_price + half_range
+        else:
+            lower = self.config.lower_price
+            upper = self.config.upper_price
+
+        # Initialize engine
+        engine = GridEngine(self.config)
+        engine.initialize(current_price, lower, upper)
+        original_investment = self.config.total_investment
 
         # Tracking
-        trades: list[Trade] = []
-        equity_curve: list[float] = []
-        equity_dates: list = []
-        total_fees = 0.0
-        current_trade: Trade | None = None
+        equity_curve = []
+        equity_dates = []
+        snapshots = []
+        max_equity = original_investment
+        max_drawdown = 0.0
+        max_coin_exposure = 0.0
+        max_unrealized_loss = 0.0
+        active_candles = 0
+        total_candles = 0
 
-        for i in range(len(df)):
+        # Simulate
+        for i in range(start_pos, len(df)):
             row = df.iloc[i]
             timestamp = df.index[i]
-            signal = self.strategy.generate_signal(df, i)
+            total_candles += 1
 
-            # --- BUY ---
-            if signal.signal_type == SignalType.BUY and fiat > 0 and buy_ready:
-                buy_price = row["close"]
-                coins = fiat / buy_price
-                fee = self.taker_fee * coins
-                coins -= fee
-                fee_usd = fee * buy_price
-                total_fees += fee_usd
-                fiat = 0.0
+            close = row["close"]
+            low = row["low"]
+            high = row["high"]
+            atr = row["ATR"] if pd.notna(row["ATR"]) else 0
+            chop = row["CHOP"] if pd.notna(row["CHOP"]) else 50
 
-                # Set SL/TP from signal if provided
-                if signal.stop_loss is not None:
-                    stop_loss = signal.stop_loss
-                else:
-                    stop_loss = 0.0
-                if signal.take_profit is not None:
-                    take_profit = signal.take_profit
-                else:
-                    take_profit = float("inf")
+            # Update regime
+            if self.config.regime_filter:
+                engine.update_regime(chop, atr)
 
-                wallet = coins * row["close"]
-                if wallet > last_ath:
-                    last_ath = wallet
+            # Check for breakout / rebalance
+            if engine.levels and self.config.rebalance_on_breakout:
+                if close < engine.levels[0] or close > engine.levels[-1]:
+                    engine.current_atr = atr
+                    engine.rebalance(close)
 
-                current_trade = Trade(
-                    entry_time=timestamp,
-                    side=Side.BUY,
-                    entry_price=buy_price,
-                    quantity=coins,
-                    fee=fee_usd,
-                    reason="Buy Market",
-                )
+            # Process candle
+            engine.update(close, low, high, timestamp, self.fee_rate)
 
-            # --- STOP LOSS ---
-            elif coins > 0 and row["low"] < stop_loss:
-                sell_price = stop_loss
-                fiat = coins * sell_price
-                fee = self.maker_fee * fiat
-                fiat -= fee
-                total_fees += fee
-                coins = 0.0
-                buy_ready = False
-
-                wallet = fiat
-                if wallet > last_ath:
-                    last_ath = wallet
-
-                if current_trade:
-                    current_trade.exit_time = timestamp
-                    current_trade.exit_price = sell_price
-                    current_trade.exit_fee = fee
-                    current_trade.pnl = wallet - (current_trade.entry_price * current_trade.quantity)
-                    current_trade.reason = "Sell Stop Loss"
-                    trades.append(current_trade)
-                    current_trade = None
-
-            # --- TAKE PROFIT ---
-            elif coins > 0 and row["high"] > take_profit:
-                sell_price = take_profit
-                fiat = coins * sell_price
-                fee = self.maker_fee * fiat
-                fiat -= fee
-                total_fees += fee
-                coins = 0.0
-                buy_ready = False
-
-                wallet = fiat
-                if wallet > last_ath:
-                    last_ath = wallet
-
-                if current_trade:
-                    current_trade.exit_time = timestamp
-                    current_trade.exit_price = sell_price
-                    current_trade.exit_fee = fee
-                    current_trade.pnl = wallet - (current_trade.entry_price * current_trade.quantity)
-                    current_trade.reason = "Sell Take Profit"
-                    trades.append(current_trade)
-                    current_trade = None
-
-            # --- SELL MARKET ---
-            elif signal.signal_type == SignalType.SELL:
-                buy_ready = True
-                if coins > 0:
-                    sell_price = row["close"]
-                    fiat = coins * sell_price
-                    fee = self.taker_fee * fiat
-                    fiat -= fee
-                    total_fees += fee
-                    coins = 0.0
-
-                    wallet = fiat
-                    if wallet > last_ath:
-                        last_ath = wallet
-
-                    if current_trade:
-                        current_trade.exit_time = timestamp
-                        current_trade.exit_price = sell_price
-                        current_trade.exit_fee = fee
-                        current_trade.pnl = wallet - (current_trade.entry_price * current_trade.quantity)
-                        current_trade.reason = "Sell Market"
-                        trades.append(current_trade)
-                        current_trade = None
+            if engine.state.value == "running":
+                active_candles += 1
 
             # Track equity
-            current_wallet = fiat + coins * row["close"]
-            equity_curve.append(current_wallet)
+            equity = engine.value_at_price(close)
+            equity_curve.append(equity)
             equity_dates.append(timestamp)
 
-        # Final wallet value
-        final_balance = fiat + coins * df.iloc[-1]["close"]
-
-        # Compute stats
-        return self._compute_stats(trades, equity_curve, equity_dates, final_balance, total_fees, df)
-
-    def _compute_stats(
-        self,
-        trades: list[Trade],
-        equity_curve: list[float],
-        equity_dates: list,
-        final_balance: float,
-        total_fees: float,
-        df: pd.DataFrame,
-    ) -> BacktestResult:
-        """Compute performance statistics from the trade list."""
-        # Completed trades (those with exits)
-        completed = [t for t in trades if t.exit_price is not None]
-
-        # Trade returns
-        returns = []
-        for t in completed:
-            ret_pct = ((t.exit_price - t.entry_price) / t.entry_price) * 100
-            returns.append(ret_pct)
-
-        winning = [r for r in returns if r > 0]
-        losing = [r for r in returns if r <= 0]
-
-        # Buy and hold
-        ini_close = df.iloc[0]["close"]
-        last_close = df.iloc[-1]["close"]
-        buy_hold_pct = ((last_close - ini_close) / ini_close) * 100
-
-        # Total return
-        total_return_pct = ((final_balance - self.initial_balance) / self.initial_balance) * 100
-
-        # Max drawdown from equity curve
-        max_drawdown = 0.0
-        peak = equity_curve[0] if equity_curve else 0
-        for val in equity_curve:
-            if val > peak:
-                peak = val
-            dd = (val - peak) / peak if peak > 0 else 0
+            # Track drawdown
+            if equity > max_equity:
+                max_equity = equity
+            dd = (equity - max_equity) / max_equity if max_equity > 0 else 0
             if dd < max_drawdown:
                 max_drawdown = dd
 
+            # Track exposure
+            coin_value = engine.coin_held * close
+            if coin_value > 0:
+                exposure = coin_value / equity if equity > 0 else 0
+                if exposure > max_coin_exposure:
+                    max_coin_exposure = exposure
+
+            # Track unrealized loss
+            unrealized = coin_value - (original_investment - engine.fiat_held)
+            if unrealized < max_unrealized_loss:
+                max_unrealized_loss = unrealized
+
+            # Periodic snapshots
+            if total_candles % self.snapshot_interval == 0:
+                snapshots.append(engine.get_snapshot(close, timestamp))
+
+        # Final stats
+        final_value = engine.value_at_price(df.iloc[-1]["close"])
+        total_profit = engine.total_profit
+        total_fees = engine.total_fees
+
+        roi = ((final_value - original_investment) / original_investment * 100
+               if original_investment > 0 else 0)
+
+        # Duration
+        start_date = df.index[start_pos]
+        end_date = df.index[-1]
+        duration = (end_date - start_date).total_seconds() / 86400
+        annualized_roi = (roi / duration * 365) if duration > 0 else 0
+
+        # Buy and hold
+        first_close = df.iloc[start_pos]["close"]
+        last_close = df.iloc[-1]["close"]
+        buy_hold_roi = ((last_close - first_close) / first_close * 100)
+
+        # Average per cycle
+        n_cycles = len(engine.completed_orders)
+        avg_profit = total_profit / n_cycles if n_cycles > 0 else 0
+        avg_profit_pct = sum(o.return_pct for o in engine.completed_orders) / n_cycles if n_cycles > 0 else 0
+
+        uptime = active_candles / total_candles * 100 if total_candles > 0 else 0
+
         return BacktestResult(
-            trades=completed,
+            initial_investment=original_investment,
+            final_value=round(final_value, 2),
+            total_profit=round(total_profit, 2),
+            total_fees=round(total_fees, 2),
+            roi_pct=round(roi, 2),
+            annualized_roi_pct=round(annualized_roi, 2),
+            buy_hold_roi_pct=round(buy_hold_roi, 2),
+            vs_hold_pct=round(roi - buy_hold_roi, 2),
+            completed_cycles=n_cycles,
+            total_buy_fills=n_cycles,  # each cycle = 1 buy + 1 sell
+            total_sell_fills=n_cycles,
+            avg_profit_per_cycle=round(avg_profit, 4),
+            avg_profit_pct_per_cycle=round(avg_profit_pct, 4),
+            max_drawdown_pct=round(max_drawdown * 100, 2),
+            max_coin_exposure_pct=round(max_coin_exposure * 100, 2),
+            max_unrealized_loss=round(max_unrealized_loss, 2),
+            start_date=start_date,
+            end_date=end_date,
+            duration_days=round(duration, 1),
+            uptime_pct=round(uptime, 1),
+            completed_orders=engine.completed_orders,
             equity_curve=equity_curve,
             equity_dates=equity_dates,
-            final_balance=round(final_balance, 2),
-            initial_balance=self.initial_balance,
-            total_return_pct=round(total_return_pct, 2),
-            buy_hold_return_pct=round(buy_hold_pct, 2),
-            max_drawdown_pct=round(max_drawdown * 100, 2),
-            win_rate=round(len(winning) / len(completed) * 100, 2) if completed else 0.0,
-            avg_win_pct=round(sum(winning) / len(winning), 2) if winning else 0.0,
-            avg_loss_pct=round(sum(losing) / len(losing), 2) if losing else 0.0,
-            total_fees=round(total_fees, 2),
-            best_trade_pct=round(max(returns), 2) if returns else 0.0,
-            worst_trade_pct=round(min(returns), 2) if returns else 0.0,
-            num_trades=len(completed),
-            num_winning=len(winning),
-            num_losing=len(losing),
+            snapshots=snapshots,
         )

@@ -1,55 +1,87 @@
-"""Risk management module.
+"""Risk Management for the Grid Bot.
 
-Handles position sizing, stop loss/take profit, and max drawdown enforcement.
+Enforces position limits, max drawdown, and exposure rules.
 """
 
 from dataclasses import dataclass
 from loguru import logger
 
+from src.core.exceptions import CircuitBreakerError
+
 
 @dataclass
-class RiskParams:
-    stop_loss_pct: float = 0.02
-    take_profit_pct: float = 0.10
-    max_drawdown_pct: float = 0.20
-    min_trade_size_usd: float = 5.0
-    position_size: float = 1.0  # fraction of available balance
+class RiskConfig:
+    """Risk management parameters."""
+    max_drawdown_pct: float = 0.15        # halt if portfolio drops 15%
+    max_position_pct: float = 0.50        # max 50% of capital in coin
+    max_single_order_pct: float = 0.05    # max 5% of capital per order
+    daily_loss_limit: float = 0.05        # halt if daily loss > 5%
 
 
 class RiskManager:
-    """Validates trades against risk parameters."""
+    """Monitors and enforces risk limits."""
 
-    def __init__(self, params: RiskParams):
-        self.params = params
-        self.peak_balance = 0.0
-        self.current_drawdown = 0.0
+    def __init__(self, config: RiskConfig, initial_capital: float):
+        self.config = config
+        self.initial_capital = initial_capital
+        self.peak_value = initial_capital
+        self.daily_start_value = initial_capital
+        self.halted = False
+        self.halt_reason = ""
 
-    def can_buy(self, balance_usd: float) -> bool:
-        """Check if we have enough balance and haven't hit max drawdown."""
-        if balance_usd < self.params.min_trade_size_usd:
-            logger.debug(f"Balance {balance_usd:.2f} below min trade size {self.params.min_trade_size_usd}")
+    def check(self, current_value: float, coin_value: float) -> bool:
+        """Check all risk limits. Returns True if trading is allowed.
+
+        Raises CircuitBreakerError if a limit is breached.
+        """
+        if self.halted:
             return False
-        if self.current_drawdown < -self.params.max_drawdown_pct:
-            logger.warning(f"Max drawdown reached: {self.current_drawdown:.2%}")
+
+        # Max drawdown from peak
+        if current_value > self.peak_value:
+            self.peak_value = current_value
+
+        drawdown = (self.peak_value - current_value) / self.peak_value
+        if drawdown > self.config.max_drawdown_pct:
+            self._halt(f"Max drawdown breached: {drawdown:.1%} > {self.config.max_drawdown_pct:.1%}")
+            return False
+
+        # Max position exposure
+        if current_value > 0:
+            position_pct = coin_value / current_value
+            if position_pct > self.config.max_position_pct:
+                logger.warning(f"Position exposure {position_pct:.1%} > limit {self.config.max_position_pct:.1%}")
+                return False
+
+        # Daily loss limit
+        daily_change = (current_value - self.daily_start_value) / self.daily_start_value
+        if daily_change < -self.config.daily_loss_limit:
+            self._halt(f"Daily loss limit breached: {daily_change:.1%}")
+            return False
+
+        return True
+
+    def validate_order_size(self, order_value: float, current_capital: float) -> bool:
+        """Check if a single order is within size limits."""
+        if current_capital <= 0:
+            return False
+        pct = order_value / current_capital
+        if pct > self.config.max_single_order_pct:
+            logger.debug(f"Order too large: {pct:.1%} > {self.config.max_single_order_pct:.1%}")
             return False
         return True
 
-    def compute_position_size(self, balance_usd: float, price: float) -> float:
-        """Compute the quantity to buy based on position sizing."""
-        amount_usd = balance_usd * self.params.position_size
-        return amount_usd / price
+    def new_day(self, current_value: float) -> None:
+        """Reset daily tracking."""
+        self.daily_start_value = current_value
 
-    def compute_stop_loss(self, entry_price: float) -> float:
-        """Compute stop loss price from entry price."""
-        return entry_price - self.params.stop_loss_pct * entry_price
+    def reset(self) -> None:
+        """Reset halt state (manual override)."""
+        self.halted = False
+        self.halt_reason = ""
+        logger.info("Risk manager reset — trading resumed")
 
-    def compute_take_profit(self, entry_price: float) -> float:
-        """Compute take profit price from entry price."""
-        return entry_price + self.params.take_profit_pct * entry_price
-
-    def update_balance(self, current_balance: float) -> None:
-        """Update peak balance and current drawdown."""
-        if current_balance > self.peak_balance:
-            self.peak_balance = current_balance
-        if self.peak_balance > 0:
-            self.current_drawdown = (current_balance - self.peak_balance) / self.peak_balance
+    def _halt(self, reason: str) -> None:
+        self.halted = True
+        self.halt_reason = reason
+        logger.error(f"CIRCUIT BREAKER: {reason}")

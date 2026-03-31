@@ -1,11 +1,9 @@
-"""CLI entry point for the crypto trading bot.
+"""Grid Trading Bot CLI.
 
 Usage:
-    python main.py backtest --strategy sma_crossover --symbol BTCUSDT --start "01 January 2021"
-    python main.py backtest --strategy ema_crossover --symbol ETHUSDT --start "01 January 2021"
-    python main.py train --strategy ml_trend --symbol ETHUSDT --start "01 January 2021"
-    python main.py backtest --strategy ml_trend --symbol ETHUSDT --start "01 January 2021"
-    python main.py live --strategy sma_crossover
+    python main.py backtest
+    python main.py backtest --symbol BTCUSDT --grids 30 --investment 5000
+    python main.py live
     python main.py dashboard
 """
 
@@ -18,183 +16,146 @@ import yaml
 from dotenv import load_dotenv
 from loguru import logger
 
-# Load environment variables
 load_dotenv()
 
 
 def load_config(config_path: str = "config/settings.yaml") -> dict:
-    """Load configuration from YAML file."""
     path = Path(config_path)
     if not path.exists():
-        logger.error(f"Config file not found: {config_path}")
+        logger.error(f"Config not found: {config_path}")
         sys.exit(1)
     with open(path) as f:
         return yaml.safe_load(f)
 
 
-def cmd_backtest(args: argparse.Namespace, config: dict) -> None:
-    """Run a backtest."""
-    from src.data.fetcher import fetch_historical
-    from src.engine.backtester import Backtester
-    from src.strategies import get_strategy
+def _build_grid_config(args, config) -> "GridConfig":
+    from src.core.models import GridConfig
 
-    strategy_name = args.strategy or config["trading"]["strategy"]
-    symbol = args.symbol or config["trading"]["symbol"]
-    start_date = args.start or config["backtest"]["start_date"]
-    initial_balance = config["backtest"]["initial_balance"]
-
-    # Get strategy config
-    strategy_config = config["strategies"].get(strategy_name, {})
-    strategy = get_strategy(strategy_name, strategy_config)
-
-    logger.info(f"Backtest: {strategy.name} on {symbol} from {start_date}")
-    logger.info(f"Initial balance: {initial_balance} USDT")
-
-    # Fetch data
-    df = fetch_historical(symbol=symbol, start_date=start_date)
-
-    # Run backtest
-    backtester = Backtester(
-        strategy=strategy,
-        initial_balance=initial_balance,
-        maker_fee=config["risk"]["maker_fee"],
-        taker_fee=config["risk"]["taker_fee"],
+    grid_cfg = config.get("grid", {})
+    return GridConfig(
+        symbol=args.symbol or grid_cfg.get("symbol", "ETHUSDT"),
+        num_grids=args.grids or grid_cfg.get("num_grids", 20),
+        total_investment=args.investment or grid_cfg.get("total_investment", 1000),
+        use_atr_spacing=grid_cfg.get("use_atr_spacing", True),
+        atr_period=grid_cfg.get("atr_period", 14),
+        atr_multiplier=args.atr_mult or grid_cfg.get("atr_multiplier", 2.0),
+        regime_filter=grid_cfg.get("regime_filter", True),
+        chop_period=grid_cfg.get("chop_period", 14),
+        chop_threshold=grid_cfg.get("chop_threshold", 50.0),
+        rebalance_on_breakout=grid_cfg.get("rebalance_on_breakout", True),
+        lower_price=grid_cfg.get("lower_price", 0),
+        upper_price=grid_cfg.get("upper_price", 0),
     )
-    result = backtester.run(df)
-
-    # Print results
-    print("\n" + "=" * 60)
-    print(f"  BACKTEST RESULTS: {strategy.name}")
-    print(f"  {symbol} | {start_date} -> present")
-    print("=" * 60)
-    print(f"  Starting balance:       {result.initial_balance:>12.2f} USDT")
-    print(f"  Final balance:          {result.final_balance:>12.2f} USDT")
-    print(f"  Total return:           {result.total_return_pct:>11.2f}%")
-    print(f"  Buy & Hold return:      {result.buy_hold_return_pct:>11.2f}%")
-    print(f"  Max drawdown:           {result.max_drawdown_pct:>11.2f}%")
-    print("-" * 60)
-    print(f"  Total trades:           {result.num_trades:>12d}")
-    print(f"  Winning trades:         {result.num_winning:>12d}")
-    print(f"  Losing trades:          {result.num_losing:>12d}")
-    print(f"  Win rate:               {result.win_rate:>11.2f}%")
-    print(f"  Avg winning trade:      {result.avg_win_pct:>11.2f}%")
-    print(f"  Avg losing trade:       {result.avg_loss_pct:>11.2f}%")
-    print(f"  Best trade:             {result.best_trade_pct:>11.2f}%")
-    print(f"  Worst trade:            {result.worst_trade_pct:>11.2f}%")
-    print(f"  Total fees:             {result.total_fees:>12.2f} USDT")
-    print("=" * 60)
 
 
-def cmd_live(args: argparse.Namespace, config: dict) -> None:
-    """Run live trading."""
+def cmd_backtest(args, config):
+    from src.core.models import GridConfig
+    from src.data.fetcher import fetch_historical
+    from src.engine.backtester import GridBacktester
+
+    grid_config = _build_grid_config(args, config)
+    start_date = args.start or config.get("backtest", {}).get("start_date", "01 January 2024")
+    fee_rate = config.get("risk", {}).get("fee_rate", 0.001)
+    snapshot_interval = config.get("backtest", {}).get("snapshot_interval", 24)
+
+    logger.info(f"Grid Backtest: {grid_config.symbol} from {start_date}")
+    logger.info(f"Grids={grid_config.num_grids}, Investment={grid_config.total_investment} USDT")
+
+    df = fetch_historical(symbol=grid_config.symbol, start_date=start_date)
+
+    bt = GridBacktester(grid_config, fee_rate=fee_rate, snapshot_interval=snapshot_interval)
+    result = bt.run(df)
+
+    print("\n" + "=" * 65)
+    print(f"  GRID BOT BACKTEST — {grid_config.symbol}")
+    print(f"  {result.start_date.strftime('%Y-%m-%d')} -> {result.end_date.strftime('%Y-%m-%d')} ({result.duration_days:.0f} days)")
+    print("=" * 65)
+    print(f"  Investment:             {result.initial_investment:>12.2f} USDT")
+    print(f"  Final Value:            {result.final_value:>12.2f} USDT")
+    print(f"  Grid Profit:            {result.total_profit:>+12.2f} USDT")
+    print(f"  ROI:                    {result.roi_pct:>+11.2f}%")
+    print(f"  Annualized ROI:         {result.annualized_roi_pct:>+11.2f}%")
+    print(f"  Buy & Hold:             {result.buy_hold_roi_pct:>+11.2f}%")
+    print(f"  vs Buy & Hold:          {result.vs_hold_pct:>+11.2f}%")
+    print("-" * 65)
+    print(f"  Completed Cycles:       {result.completed_cycles:>12d}")
+    print(f"  Avg Profit/Cycle:       {result.avg_profit_per_cycle:>12.4f} USDT")
+    print(f"  Avg Return/Cycle:       {result.avg_profit_pct_per_cycle:>11.4f}%")
+    print(f"  Total Fees:             {result.total_fees:>12.2f} USDT")
+    print("-" * 65)
+    print(f"  Max Drawdown:           {result.max_drawdown_pct:>11.2f}%")
+    print(f"  Max Coin Exposure:      {result.max_coin_exposure_pct:>11.2f}%")
+    print(f"  Grid Uptime:            {result.uptime_pct:>11.1f}%")
+    print("=" * 65)
+
+
+def cmd_live(args, config):
     from src.exchange.binance_client import BinanceExchangeClient
-    from src.engine.live_trader import LiveTrader
-    from src.engine.risk_manager import RiskManager, RiskParams
-    from src.strategies import get_strategy
+    from src.engine.live_trader import LiveGridTrader
+    from src.engine.risk_manager import RiskConfig
 
     api_key = os.getenv("BINANCE_API_KEY", "")
     api_secret = os.getenv("BINANCE_API_SECRET", "")
 
     if not api_key or not api_secret:
-        logger.error("BINANCE_API_KEY and BINANCE_API_SECRET must be set in .env")
+        logger.error("Set BINANCE_API_KEY and BINANCE_API_SECRET in .env")
         sys.exit(1)
 
-    strategy_name = args.strategy or config["trading"]["strategy"]
-    symbol = args.symbol or config["trading"]["symbol"]
-
-    strategy_config = config["strategies"].get(strategy_name, {})
-    strategy = get_strategy(strategy_name, strategy_config)
+    grid_config = _build_grid_config(args, config)
+    risk_cfg = config.get("risk", {})
+    risk_config = RiskConfig(
+        max_drawdown_pct=risk_cfg.get("max_drawdown_pct", 0.15),
+        max_position_pct=risk_cfg.get("max_position_pct", 0.50),
+        max_single_order_pct=risk_cfg.get("max_single_order_pct", 0.05),
+        daily_loss_limit=risk_cfg.get("daily_loss_limit", 0.05),
+    )
 
     exchange = BinanceExchangeClient(
         api_key=api_key,
         api_secret=api_secret,
-        testnet=config["exchange"].get("testnet", True),
+        testnet=config.get("exchange", {}).get("testnet", True),
     )
 
-    risk_params = RiskParams(
-        stop_loss_pct=config["risk"].get("stop_loss_pct", strategy_config.get("stop_loss_pct", 0.02)),
-        take_profit_pct=config["risk"].get("take_profit_pct", strategy_config.get("take_profit_pct", 0.10)),
-        max_drawdown_pct=config["risk"]["max_drawdown_pct"],
-        min_trade_size_usd=config["risk"]["min_trade_size_usd"],
-        position_size=config["risk"].get("position_size", 1.0),
-    )
-
-    trader = LiveTrader(
+    trader = LiveGridTrader(
         exchange=exchange,
-        strategy=strategy,
-        risk_manager=RiskManager(risk_params),
-        symbol=symbol,
-        interval=config["trading"]["interval"],
+        grid_config=grid_config,
+        risk_config=risk_config,
+        fee_rate=risk_cfg.get("fee_rate", 0.001),
+        interval_seconds=config.get("live", {}).get("interval_seconds", 60),
     )
 
-    logger.info(f"Starting live trading: {strategy.name} on {symbol}")
-    trader.run(interval_seconds=3600)
+    trader.run()
 
 
-def cmd_train(args: argparse.Namespace, config: dict) -> None:
-    """Train a ML model on historical data."""
-    from src.data.fetcher import fetch_historical
-    from src.strategies.ml.trend_predictor import MLTrendStrategy
-
-    symbol = args.symbol or config["trading"]["symbol"]
-    start_date = args.start or config["backtest"]["start_date"]
-
-    strategy_config = config["strategies"].get("ml_trend", {})
-    strategy = MLTrendStrategy(strategy_config)
-
-    logger.info(f"Training ML model on {symbol} from {start_date}")
-
-    # Fetch data
-    df = fetch_historical(symbol=symbol, start_date=start_date)
-
-    # Train
-    metrics = strategy.train(df)
-
-    print("\n" + "=" * 60)
-    print("  ML MODEL TRAINING RESULTS")
-    print("=" * 60)
-    print(f"  Samples:                {metrics['n_samples']:>12d}")
-    print(f"  Features:               {metrics['n_features']:>12d}")
-    print(f"  CV Accuracy (mean):     {metrics['cv_accuracy_mean']:>11.4f}")
-    print(f"  CV Accuracy (std):      {metrics['cv_accuracy_std']:>11.4f}")
-    print(f"  Target balance:         {metrics['target_balance']}")
-    print("=" * 60)
-    print(f"\n  Model saved. You can now backtest with:")
-    print(f"  python main.py backtest --strategy ml_trend --symbol {symbol} --start \"{start_date}\"")
-
-
-def cmd_dashboard(args: argparse.Namespace, config: dict) -> None:
-    """Launch the web dashboard."""
+def cmd_dashboard(args, config):
     from src.dashboard.app import create_app
 
     host = config.get("dashboard", {}).get("host", "127.0.0.1")
     port = config.get("dashboard", {}).get("port", 8050)
-    logger.info(f"Starting dashboard on {host}:{port}")
+    logger.info(f"Dashboard: http://{host}:{port}")
     app = create_app(config)
     app.run(host=host, port=port, debug=True)
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Crypto Trading Bot")
-    parser.add_argument("--config", default="config/settings.yaml", help="Path to config file")
+    parser = argparse.ArgumentParser(description="Grid Trading Bot")
+    parser.add_argument("--config", default="config/settings.yaml")
     subparsers = parser.add_subparsers(dest="command")
 
     # Backtest
-    bt_parser = subparsers.add_parser("backtest", help="Run a backtest")
-    bt_parser.add_argument("--strategy", type=str, help="Strategy name")
-    bt_parser.add_argument("--symbol", type=str, help="Trading pair (e.g., BTCUSDT)")
-    bt_parser.add_argument("--start", type=str, help="Start date (e.g., '01 January 2021')")
+    bt = subparsers.add_parser("backtest", help="Run grid bot backtest")
+    bt.add_argument("--symbol", type=str, help="Trading pair")
+    bt.add_argument("--grids", type=int, help="Number of grid lines")
+    bt.add_argument("--investment", type=float, help="Total investment in USDT")
+    bt.add_argument("--atr-mult", type=float, help="ATR multiplier for grid range")
+    bt.add_argument("--start", type=str, help="Start date")
 
     # Live
-    live_parser = subparsers.add_parser("live", help="Run live trading")
-    live_parser.add_argument("--strategy", type=str, help="Strategy name")
-    live_parser.add_argument("--symbol", type=str, help="Trading pair")
-
-    # Train ML
-    train_parser = subparsers.add_parser("train", help="Train a ML model")
-    train_parser.add_argument("--strategy", type=str, default="ml_trend", help="ML strategy to train")
-    train_parser.add_argument("--symbol", type=str, help="Trading pair for training data")
-    train_parser.add_argument("--start", type=str, help="Start date for training data")
+    live = subparsers.add_parser("live", help="Run live grid bot")
+    live.add_argument("--symbol", type=str)
+    live.add_argument("--grids", type=int)
+    live.add_argument("--investment", type=float)
+    live.add_argument("--atr-mult", type=float)
 
     # Dashboard
     subparsers.add_parser("dashboard", help="Launch web dashboard")
@@ -206,8 +167,6 @@ def main():
         cmd_backtest(args, config)
     elif args.command == "live":
         cmd_live(args, config)
-    elif args.command == "train":
-        cmd_train(args, config)
     elif args.command == "dashboard":
         cmd_dashboard(args, config)
     else:

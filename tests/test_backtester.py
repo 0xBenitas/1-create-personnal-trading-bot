@@ -1,92 +1,140 @@
-"""Tests for the backtesting engine."""
+"""Tests for the Grid Bot backtester."""
 
 import numpy as np
 import pandas as pd
 
-from src.engine.backtester import Backtester
-from src.strategies.sma_crossover import SMACrossoverStrategy
-from src.strategies.ema_crossover import EMACrossoverStrategy
+from src.core.models import GridConfig
+from src.engine.backtester import GridBacktester
 
 
-def _make_bull_bear_data(n: int = 200) -> pd.DataFrame:
-    """Create data with a bull run then bear market for predictable backtest results."""
-    rng = np.random.default_rng(42)
-    # First half: strong uptrend, second half: strong downtrend
-    half = n // 2
-    up = 100 + np.arange(half) * 2 + rng.normal(0, 0.5, half)
-    down = up[-1] - np.arange(half) * 2 + rng.normal(0, 0.5, half)
-    close = np.concatenate([up, down])
+def _make_ranging_data(n: int = 500, center: float = 100, amplitude: float = 20, seed: int = 42) -> pd.DataFrame:
+    """Create oscillating OHLCV data — ideal for grid bot."""
+    rng = np.random.default_rng(seed)
+    t = np.linspace(0, 10 * np.pi, n)
+    close = center + amplitude * np.sin(t) + rng.normal(0, 2, n)
+    noise = rng.uniform(1, 5, n)
+
     return pd.DataFrame({
-        "open": close - rng.uniform(0, 1, n),
-        "high": close + rng.uniform(0, 2, n),
-        "low": close - rng.uniform(0, 2, n),
+        "open": close + rng.normal(0, 1, n),
+        "high": close + noise,
+        "low": close - noise,
         "close": close,
         "volume": rng.uniform(100, 1000, n),
-    }, index=pd.date_range("2021-01-01", periods=n, freq="h"))
+    }, index=pd.date_range("2024-01-01", periods=n, freq="h"))
 
 
-def test_backtester_returns_result():
-    strategy = SMACrossoverStrategy({"sma_fast": 10, "sma_slow": 20})
-    bt = Backtester(strategy, initial_balance=1000)
-    df = _make_bull_bear_data(200)
+def _make_trending_data(n: int = 500, start: float = 100, end: float = 200, seed: int = 42) -> pd.DataFrame:
+    """Create trending OHLCV data — bad for grid bot."""
+    rng = np.random.default_rng(seed)
+    close = np.linspace(start, end, n) + rng.normal(0, 2, n)
+    noise = rng.uniform(1, 5, n)
+
+    return pd.DataFrame({
+        "open": close + rng.normal(0, 1, n),
+        "high": close + noise,
+        "low": close - noise,
+        "close": close,
+        "volume": rng.uniform(100, 1000, n),
+    }, index=pd.date_range("2024-01-01", periods=n, freq="h"))
+
+
+def test_backtest_ranging_market():
+    """Grid bot should be profitable in a ranging market."""
+    df = _make_ranging_data(n=1000, center=100, amplitude=20)
+    config = GridConfig(
+        symbol="TEST", num_grids=10, total_investment=1000,
+        use_atr_spacing=True, atr_multiplier=2.0,
+        regime_filter=False, rebalance_on_breakout=True,
+    )
+
+    bt = GridBacktester(config, fee_rate=0.001)
     result = bt.run(df)
 
-    assert result.initial_balance == 1000
-    assert result.final_balance > 0
-    assert len(result.equity_curve) == 200
-    assert len(result.equity_dates) == 200
+    assert result.initial_investment == 1000
+    assert result.final_value > 0
+    assert result.completed_cycles > 0
+    assert result.total_fees > 0
+    assert len(result.equity_curve) > 0
+    assert result.duration_days > 0
 
 
-def test_backtester_fees_deducted():
-    strategy = SMACrossoverStrategy({"sma_fast": 10, "sma_slow": 20})
-    bt = Backtester(strategy, initial_balance=1000, taker_fee=0.001)
-    df = _make_bull_bear_data(200)
-    result = bt.run(df)
-    # If any trades happened, fees should be > 0
-    if result.num_trades > 0:
-        assert result.total_fees > 0
+def test_backtest_generates_profit_in_range():
+    """In a clearly ranging market, grid bot should generate grid profit."""
+    df = _make_ranging_data(n=2000, center=100, amplitude=15)
+    config = GridConfig(
+        symbol="TEST", num_grids=10, total_investment=1000,
+        use_atr_spacing=True, atr_multiplier=3.0,
+        regime_filter=False, rebalance_on_breakout=True,
+    )
 
-
-def test_backtester_equity_curve_matches_final():
-    strategy = SMACrossoverStrategy({"sma_fast": 10, "sma_slow": 20})
-    bt = Backtester(strategy, initial_balance=1000)
-    df = _make_bull_bear_data(200)
-    result = bt.run(df)
-    # Last equity curve value should be close to final balance
-    assert abs(result.equity_curve[-1] - result.final_balance) < 1.0
-
-
-def test_backtester_with_ema_strategy():
-    strategy = EMACrossoverStrategy({
-        "ema_fast": 5, "ema_slow": 10,
-        "stop_loss_pct": 0.02, "take_profit_pct": 0.10,
-    })
-    bt = Backtester(strategy, initial_balance=1000)
-    df = _make_bull_bear_data(200)
+    bt = GridBacktester(config, fee_rate=0.0005)  # low fees
     result = bt.run(df)
 
-    assert result.initial_balance == 1000
-    assert result.final_balance > 0
-    # With SL/TP, we should see some stop loss or take profit trades
-    if result.num_trades > 0:
-        reasons = set(t.reason for t in result.trades)
-        assert len(reasons) > 0  # At least one type of exit
+    # Grid profit should be positive (from completed buy-sell cycles)
+    assert result.total_profit > 0
+    assert result.completed_cycles > 5
 
 
-def test_backtester_no_trades_if_no_signal():
-    """If data is flat / within warmup, no trades should happen."""
-    strategy = SMACrossoverStrategy({"sma_fast": 50, "sma_slow": 100})
-    bt = Backtester(strategy, initial_balance=1000)
-    # Only 50 rows — not enough for SMA100 warmup
-    df = _make_bull_bear_data(50)
+def test_backtest_with_regime_filter():
+    """Regime filter should reduce uptime in trending data."""
+    df = _make_trending_data(n=500)
+    config = GridConfig(
+        symbol="TEST", num_grids=10, total_investment=1000,
+        use_atr_spacing=True, atr_multiplier=2.0,
+        regime_filter=True,
+        rebalance_on_breakout=True,
+    )
+
+    bt = GridBacktester(config, fee_rate=0.001)
     result = bt.run(df)
-    assert result.num_trades == 0
-    assert result.final_balance == 1000
+
+    # With regime filter, uptime should be < 100%
+    assert result.uptime_pct < 100
 
 
-def test_backtester_drawdown_is_negative():
-    strategy = SMACrossoverStrategy({"sma_fast": 10, "sma_slow": 20})
-    bt = Backtester(strategy, initial_balance=1000)
-    df = _make_bull_bear_data(200)
+def test_backtest_drawdown_tracked():
+    df = _make_ranging_data(n=500)
+    config = GridConfig(
+        symbol="TEST", num_grids=10, total_investment=1000,
+        use_atr_spacing=True, atr_multiplier=2.0,
+        regime_filter=False, rebalance_on_breakout=True,
+    )
+
+    bt = GridBacktester(config, fee_rate=0.001)
     result = bt.run(df)
+
+    # Drawdown should be negative (or zero)
     assert result.max_drawdown_pct <= 0
+
+
+def test_backtest_equity_curve_length():
+    df = _make_ranging_data(n=200)
+    config = GridConfig(
+        symbol="TEST", num_grids=5, total_investment=1000,
+        use_atr_spacing=True, atr_multiplier=2.0,
+        regime_filter=False, rebalance_on_breakout=True,
+    )
+
+    bt = GridBacktester(config, fee_rate=0.001)
+    result = bt.run(df)
+
+    # Equity curve should have entries for every candle after warmup
+    assert len(result.equity_curve) > 100
+    assert len(result.equity_curve) == len(result.equity_dates)
+
+
+def test_backtest_snapshots():
+    df = _make_ranging_data(n=200)
+    config = GridConfig(
+        symbol="TEST", num_grids=5, total_investment=1000,
+        use_atr_spacing=True, atr_multiplier=2.0,
+        regime_filter=False, rebalance_on_breakout=True,
+    )
+
+    bt = GridBacktester(config, fee_rate=0.001, snapshot_interval=10)
+    result = bt.run(df)
+
+    assert len(result.snapshots) > 0
+    snap = result.snapshots[0]
+    assert snap.investment > 0
+    assert snap.current_price > 0

@@ -6,23 +6,25 @@ class Side(str, Enum):
     SELL = "sell"
 
 
-class SignalType(str, Enum):
-    BUY = "buy"
-    SELL = "sell"
-    HOLD = "hold"
-
-
 class OrderType(str, Enum):
     MARKET = "market"
     LIMIT = "limit"
 
 
-class Timeframe(str, Enum):
-    M1 = "1m"
-    M5 = "5m"
-    M15 = "15m"
-    M30 = "30m"
-    H1 = "1h"
-    H4 = "4h"
-    D1 = "1d"
-    W1 = "1w"
+class OrderStatus(str, Enum):
+    PENDING = "pending"
+    FILLED = "filled"
+    CANCELLED = "cancelled"
+    PARTIAL = "partial"
+
+
+class GridState(str, Enum):
+    RUNNING = "running"
+    PAUSED = "paused"      # paused by regime filter
+    STOPPED = "stopped"    # manually stopped or circuit breaker
+
+
+class MarketRegime(str, Enum):
+    TRENDING = "trending"
+    RANGING = "ranging"
+    UNKNOWN = "unknown"

@@ -1,22 +1,26 @@
 class TradingBotError(Exception):
-    """Base exception for the trading bot."""
+    """Base exception."""
 
 
 class InsufficientBalanceError(TradingBotError):
-    """Raised when there is not enough balance to execute a trade."""
+    """Not enough balance to place order."""
 
 
 class OrderFailedError(TradingBotError):
-    """Raised when an order fails to execute on the exchange."""
+    """Order execution failed on exchange."""
 
 
 class DataFetchError(TradingBotError):
-    """Raised when data fetching from an exchange fails."""
-
-
-class StrategyError(TradingBotError):
-    """Raised when a strategy encounters an error."""
+    """Failed to fetch market data."""
 
 
 class ConfigError(TradingBotError):
-    """Raised when configuration is invalid or missing."""
+    """Invalid or missing configuration."""
+
+
+class GridError(TradingBotError):
+    """Grid bot specific error."""
+
+
+class CircuitBreakerError(TradingBotError):
+    """Risk limit breached, trading halted."""
